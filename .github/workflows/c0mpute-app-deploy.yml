@@ -1,0 +1,172 @@
+name: Deploy to c0mpute
+
+on:
+  workflow_call:
+    inputs:
+      app-id:
+        description: Existing c0mpute app ID. Leave empty for a new app.
+        type: string
+      public-health-url:
+        description: Optional public health URL, such as the app's custom domain.
+        type: string
+    secrets:
+      identity-backup:
+        description: The JSON backup of the c0mpute identity that owns the app.
+        required: true
+      identity-password:
+        description: The password for the c0mpute identity backup.
+        required: true
+      app-secrets:
+        description: JSON object containing the app's complete set of secret environment values.
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    if: github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    concurrency:
+      group: c0mpute-production
+      cancel-in-progress: false
+    env:
+      C0MPUTE_NO_AUTO_UPDATE: '1'
+      C0MPUTE_GATEWAY: https://gateway.c0mpute.com
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Read c0mpute manifest
+        id: manifest
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import tomllib
+
+          with open('c0mpute.toml', 'rb') as file:
+              app = tomllib.load(file)['app']
+
+          name = app['name']
+          health = app.get('health', '/')
+          if not re.fullmatch(r'[a-z0-9-]{1,59}', name):
+              raise SystemExit('Set a valid [app] name in c0mpute.toml.')
+          if not health.startswith('/') or health.startswith('//') or any(c.isspace() for c in health):
+              raise SystemExit('Set [app] health to an absolute URL path in c0mpute.toml.')
+
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print(f'name={name}', file=output)
+              print(f'health={health}', file=output)
+          PY
+
+      - name: Install c0mpute
+        env:
+          C0MPUTE_VERSION: v0.3.193
+          C0MPUTE_SHA256: fa618b9f53a376047781b44871caf1fde733c8bafc4ed2a3c5273f743400e4b6
+        run: |
+          install_dir=$(mktemp -d "$RUNNER_TEMP/c0mpute.XXXXXX")
+          archive="$install_dir/c0mpute.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" \
+            "https://github.com/profullstack/c0mpute/releases/download/$C0MPUTE_VERSION/c0mpute-linux-x86_64.tar.gz"
+          printf '%s  %s\n' "$C0MPUTE_SHA256" "$archive" | sha256sum --check
+          tar -xzf "$archive" -C "$install_dir" c0mpute
+          printf '%s\n' "$install_dir" >> "$GITHUB_PATH"
+
+      - name: Check that the commit is still current
+        id: head
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$GITHUB_REF_NAME" --jq .object.sha)
+          if [[ "$latest" == "$GITHUB_SHA" ]]; then
+            echo 'current=true' >> "$GITHUB_OUTPUT"
+          else
+            echo '::notice::A newer commit is on the default branch. Skipping this deployment.'
+          fi
+
+      - name: Deploy app
+        id: deploy
+        if: steps.head.outputs.current == 'true'
+        env:
+          APP_NAME: ${{ steps.manifest.outputs.name }}
+          EXPECTED_APP_ID: ${{ inputs.app-id }}
+          C0MPUTE_IDENTITY_BACKUP: ${{ secrets.identity-backup }}
+          C0MPUTE_DM_PASSWORD: ${{ secrets.identity-password }}
+          C0MPUTE_APP_SECRETS: ${{ secrets.app-secrets }}
+        run: |
+          if [[ -z "$C0MPUTE_IDENTITY_BACKUP" || -z "$C0MPUTE_DM_PASSWORD" ]]; then
+            echo '::error::Configure C0MPUTE_IDENTITY_BACKUP and C0MPUTE_DM_PASSWORD in GitHub Actions.'
+            exit 1
+          fi
+
+          umask 077
+          backup=$(mktemp)
+          trap 'rm -f "$backup"' EXIT
+          printf '%s' "$C0MPUTE_IDENTITY_BACKUP" > "$backup"
+          unset C0MPUTE_IDENTITY_BACKUP
+          c0mpute dm restore --from-backup "$backup"
+
+          if [[ -n "$EXPECTED_APP_ID" ]]; then
+            actual_id=$(c0mpute apps status --gateway "$C0MPUTE_GATEWAY" --json "$APP_NAME" | jq -r '.record.app_id // empty')
+            if [[ "$actual_id" != "$EXPECTED_APP_ID" ]]; then
+              echo '::error::The restored c0mpute identity and manifest do not resolve to the expected app ID.'
+              exit 1
+            fi
+          fi
+
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+
+          try:
+              secrets = json.loads(os.environ.get('C0MPUTE_APP_SECRETS') or '{}')
+          except ValueError:
+              raise SystemExit('C0MPUTE_APP_SECRETS must be a JSON object of string values.') from None
+          if not isinstance(secrets, dict) or any(
+              not re.fullmatch(r'[A-Za-z0-9_]{1,128}', key)
+              or not isinstance(value, str) or '\0' in value
+              for key, value in secrets.items()
+          ):
+              raise SystemExit('C0MPUTE_APP_SECRETS contains an invalid environment name or value.')
+          if secrets:
+              pairs = [f'{key}={value}' for key, value in secrets.items()]
+              result = subprocess.run(
+                  ['c0mpute', 'apps', 'secrets', 'set', os.environ['APP_NAME'], *pairs],
+                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+              )
+              if result.returncode:
+                  raise SystemExit('Could not configure the c0mpute app secrets.')
+          PY
+          unset C0MPUTE_APP_SECRETS
+
+          app_id=$(c0mpute apps deploy . --key account)
+          [[ "$app_id" =~ ^[0-9a-f]{20}$ ]]
+          printf 'app-id=%s\n' "$app_id" >> "$GITHUB_OUTPUT"
+
+      - name: Verify the deployed app over HTTPS
+        if: steps.head.outputs.current == 'true'
+        env:
+          APP_ID: ${{ steps.deploy.outputs.app-id }}
+          HEALTH_PATH: ${{ steps.manifest.outputs.health }}
+          PUBLIC_HEALTH_URL: ${{ inputs.public-health-url }}
+        run: |
+          check() {
+            status=$(curl --globoff --fail --silent --show-error --location --max-time 15 \
+              --retry 5 --retry-all-errors --retry-delay 3 --proto '=https' --proto-redir '=https' \
+              --header 'Cache-Control: no-cache' --output /dev/null --write-out '%{http_code}' -- "$1")
+            [[ "$status" == 2?? ]]
+          }
+
+          check "$C0MPUTE_GATEWAY/a/$APP_ID$HEALTH_PATH"
+          if [[ -n "$PUBLIC_HEALTH_URL" ]]; then
+            check "$PUBLIC_HEALTH_URL"
+          fi
+          printf 'Deployed %s to %s/a/%s/\n' "$GITHUB_SHA" "$C0MPUTE_GATEWAY" "$APP_ID" >> "$GITHUB_STEP_SUMMARY"
