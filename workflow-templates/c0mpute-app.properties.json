@@ -1,0 +1,7 @@
+{
+  "name": "Deploy to c0mpute",
+  "description": "Deploy the default branch to c0mpute Apps using your Dockerfile and c0mpute.toml.",
+  "iconName": "octicon cloud",
+  "categories": ["Deployment"],
+  "filePatterns": ["^c0mpute\\.toml$"]
+}
